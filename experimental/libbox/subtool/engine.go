@@ -191,89 +191,181 @@ func injectNodesAndGroups(
 	controlConfig TemplateLogicControlConfiguration,
 	availableNodes []StandardSingBoxOutboundConfiguration,
 ) *orderedmap.OrderedMap {
-
-	var allNodeTags []string
-	for _, node := range availableNodes {
-		allNodeTags = append(allNodeTags, node.Tag)
+	templateMap.Delete("_extra")
+	raw, _ := templateMap.Get("outbounds")
+	outbounds, ok := raw.([]interface{})
+	if !ok {
+		return templateMap
 	}
 
-	var dynamicGroups []StandardSingBoxOutboundConfiguration
-	var allRegionTags []string
+	allTags := make([]string, 0, len(availableNodes))
+	for _, node := range availableNodes {
+		allTags = append(allTags, node.Tag)
+	}
 
-	for _, regionRule := range controlConfig.RegionalGroupConfigs {
-		if len(regionRule) < 2 {
+	// regions: [组名, 正则, 可选占位符短名]。组名本身也可用于占位符。
+	regionTags := make(map[string][]string)
+	placeholders := make(map[string][]string)
+	var labels []string
+	matched := make(map[string]bool)
+	for _, rule := range controlConfig.RegionalGroupConfigs {
+		if len(rule) < 2 || rule[0] == "" {
 			continue
 		}
-		label, pattern := regionRule[0], regionRule[1]
-		reg, err := regexp.Compile("(?i)" + pattern)
+		label := rule[0]
+		if _, exists := regionTags[label]; exists {
+			continue
+		}
+		pattern, err := regexp.Compile("(?i)" + rule[1])
 		if err != nil {
 			continue
 		}
-
-		var matchedTags []string
-		for _, tag := range allNodeTags {
-			if reg.MatchString(tag) {
-				matchedTags = append(matchedTags, tag)
+		var matches []string
+		for _, tag := range allTags {
+			if pattern.MatchString(tag) {
+				matches = append(matches, tag)
+				matched[tag] = true
 			}
 		}
+		labels = append(labels, label)
+		regionTags[label] = matches
+		placeholders["<"+strings.ToLower(label)+"-proxies>"] = matches
+		if len(rule) > 2 && rule[2] != "" {
+			placeholders["<"+strings.ToLower(rule[2])+"-proxies>"] = matches
+		}
+	}
 
-		if len(matchedTags) > 0 {
-			group := StandardSingBoxOutboundConfiguration{
+	// 按订阅顺序取所有地区的补集，仅提供节点，不生成地区组。
+	var otherTags []string
+	for _, tag := range allTags {
+		if !matched[tag] {
+			otherTags = append(otherTags, tag)
+		}
+	}
+	placeholders["<other-proxies>"] = otherTags
+
+	// 先收集手动组，使覆盖行为与动态占位符的位置无关。
+	manual := make(map[string]bool)
+	for _, item := range outbounds {
+		if group, ok := item.(orderedmap.OrderedMap); ok {
+			tag, _ := group.Get("tag")
+			if label, ok := tag.(string); ok {
+				manual[label] = true
+			}
+		}
+	}
+
+	hidden := make(map[string]bool)
+	var dynamic []interface{}
+	var groupTags []string
+	for _, label := range labels {
+		tags := regionTags[label]
+		if len(tags) == 0 {
+			if !manual[label] {
+				hidden[label] = true
+			}
+			continue
+		}
+		groupTags = append(groupTags, label)
+		if !manual[label] {
+			dynamic = append(dynamic, StandardSingBoxOutboundConfiguration{
 				Type:                "urltest",
 				Tag:                 label,
-				Outbounds:           matchedTags,
+				Outbounds:           tags,
 				ConnectivityTestUrl: "https://www.gstatic.com/generate_204",
 				TestInterval:        "3m",
 				ToleranceValue:      150,
-			}
-			dynamicGroups = append(dynamicGroups, group)
-			allRegionTags = append(allRegionTags, label)
+			})
 		}
 	}
+	placeholders["<all-proxies>"] = allTags
+	placeholders["<all-region-groups>"] = groupTags
 
-	if rawOutbounds, exists := templateMap.Get("outbounds"); exists {
-		originalList := rawOutbounds.([]interface{})
-		var newList []interface{}
-
-		for _, item := range originalList {
-			if placeholder, isStr := item.(string); isStr {
-				if placeholder == "<dynamic-region-groups>" {
-					for _, rg := range dynamicGroups {
-						newList = append(newList, rg)
+	var result []interface{}
+	for _, item := range outbounds {
+		if item == "<dynamic-region-groups>" {
+			result = append(result, dynamic...)
+			continue
+		}
+		group, ok := item.(orderedmap.OrderedMap)
+		if !ok {
+			result = append(result, item)
+			continue
+		}
+		// 手动出站只展开显式占位符，不补字段。
+		rawMembers, _ := group.Get("outbounds")
+		if members, ok := rawMembers.([]interface{}); ok {
+			expanded := make([]interface{}, 0, len(members))
+			for _, member := range members {
+				name, isString := member.(string)
+				if tags, found := placeholders[strings.ToLower(name)]; isString && found {
+					for _, tag := range tags {
+						expanded = append(expanded, tag)
 					}
 				} else {
-					newList = append(newList, placeholder)
+					expanded = append(expanded, member)
+				}
+			}
+			group.Set("outbounds", expanded)
+		}
+		result = append(result, group)
+	}
+	result = pruneEmptyGroups(result, hidden)
+	for _, node := range availableNodes {
+		result = append(result, node)
+	}
+	templateMap.Set("outbounds", result)
+	return templateMap
+}
+
+// 删除空组后，引用它的上层组也可能变空，逐轮处理直到没有新增隐藏组。
+func pruneEmptyGroups(items []interface{}, hidden map[string]bool) []interface{} {
+	for {
+		before := len(hidden)
+		kept := items[:0]
+		for _, item := range items {
+			group, ok := item.(orderedmap.OrderedMap)
+			if !ok {
+				kept = append(kept, item)
+				continue
+			}
+			raw, _ := group.Get("outbounds")
+			members, hasList := raw.([]interface{})
+			if hasList {
+				filtered := members[:0]
+				for _, member := range members {
+					if tag, ok := member.(string); ok && hidden[tag] {
+						continue
+					}
+					filtered = append(filtered, member)
+				}
+				group.Set("outbounds", filtered)
+				members = filtered
+			}
+			value, _ := group.Get("default")
+			if tag, ok := value.(string); ok && hidden[tag] {
+				group.Delete("default")
+			}
+			hide, _ := group.Get("_hide_if_empty")
+			if hide == true && len(members) == 0 {
+				value, _ := group.Get("tag")
+				if tag, ok := value.(string); ok {
+					hidden[tag] = true
 				}
 				continue
 			}
-
-			if objMap, isMap := item.(orderedmap.OrderedMap); isMap {
-				if subOutbounds, hasSub := objMap.Get("outbounds"); hasSub {
-					subTags := subOutbounds.([]interface{})
-					var expandedTags []string
-					for _, t := range subTags {
-						tagName, _ := t.(string)
-						switch tagName {
-						case "<all-proxies>":
-							expandedTags = append(expandedTags, allNodeTags...)
-						case "<all-region-groups>":
-							expandedTags = append(expandedTags, allRegionTags...)
-						default:
-							expandedTags = append(expandedTags, tagName)
-						}
-					}
-					objMap.Set("outbounds", expandedTags)
-				}
-				newList = append(newList, objMap)
-			}
+			kept = append(kept, group)
 		}
-
-		for _, node := range availableNodes {
-			newList = append(newList, node)
+		items = kept
+		if len(hidden) == before {
+			break
 		}
-		templateMap.Set("outbounds", newList)
 	}
-
-	templateMap.Delete("_extra")
-	return templateMap
+	for i, item := range items {
+		if group, ok := item.(orderedmap.OrderedMap); ok {
+			group.Delete("_hide_if_empty")
+			items[i] = group
+		}
+	}
+	return items
 }
