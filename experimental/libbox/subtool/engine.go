@@ -104,7 +104,11 @@ func fetchAndConvertProxies(
 
 	// 与独立 sub-tools 保持一致：订阅请求超时为 30 秒。
 	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout:   30 * time.Second,
+		Transport: subscriptionTransport(),
+	}
+	if httpClient.Transport != nil {
+		defer httpClient.CloseIdleConnections()
 	}
 
 	var fetchErrors []string
@@ -165,7 +169,7 @@ func downloadRawSubscriptionContentWithTimeout(subscriptionHttpClient *http.Clie
 	subscriptionRequest.Header.Set("User-Agent", "Go-http-client/1.1")
 	subscriptionResponse, requestError := subscriptionHttpClient.Do(subscriptionRequest)
 	if requestError != nil {
-		return "", fmt.Errorf("订阅请求失败（网络错误或超时）")
+		return "", subscriptionRequestError(requestError)
 	}
 	defer subscriptionResponse.Body.Close()
 	if subscriptionResponse.StatusCode < 200 || subscriptionResponse.StatusCode >= 300 {
